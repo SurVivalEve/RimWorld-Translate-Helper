@@ -201,16 +201,20 @@ def extract_translation():
                         log_message(f"Error removing {old_xml}: {ex}")
 
     # 4) Parse each file in the 'Defs' folder
+    output_entries = {}
     for root_dir, dirs, files in os.walk(defs_source):
         for file in files:
             if file.lower().endswith(".xml"):
                 src_path = os.path.join(root_dir, file)
-                def_type, lines = parse_single_defs_file(src_path)
-                if def_type and lines:
-                    out_folder = os.path.join(def_injected_path, def_type)
-                    os.makedirs(out_folder, exist_ok=True)
-                    out_path = os.path.join(out_folder, file)  # preserve original name
-                    write_translation_file(out_path, lines)
+                entries_by_type = parse_single_defs_file(src_path)
+                for def_type, lines in entries_by_type.items():
+                    output_entries.setdefault((def_type, file), []).extend(lines)
+
+    for (def_type, file), lines in output_entries.items():
+        out_folder = os.path.join(def_injected_path, def_type)
+        os.makedirs(out_folder, exist_ok=True)
+        out_path = os.path.join(out_folder, file)  # preserve original name
+        write_translation_file(out_path, lines)
 
     # 5) Replicate Keyed from English => chosen language
     english_keyed_path = os.path.join(mod_path, "Languages", "English", "Keyed")
@@ -256,11 +260,22 @@ def rename_if_exists(parent_folder, old_name, new_name):
     return new_path
 
 def should_extract_tag(tag_name):
-    """Return True if tag_name == 'label' or 'string' in tag_name (case-insensitive)."""
+    """Return True for supported translatable Def fields."""
     lower = tag_name.lower()
-    if lower == "label":
+    if lower in ("label", "customlabel", "description"):
         return True
     return ("string" in lower)
+
+def get_child_path(parent, child, path):
+    if child.tag != "li":
+        return path + [child.tag]
+
+    identifier = child.findtext("def") or child.findtext("key")
+    if identifier:
+        return path + [identifier.strip()]
+
+    siblings = [item for item in parent if item.tag == "li"]
+    return path + [str(siblings.index(child))]
 
 def parse_single_defs_file(xml_path):
     """
@@ -274,28 +289,22 @@ def parse_single_defs_file(xml_path):
             file_data = rf.read()
         root = ET.fromstring(file_data)
         if root.tag != "Defs":
-            return (None, None)
+            return {}
 
-        def_type = None
-        lines_collected = []
+        entries_by_type = {}
 
         for def_block in list(root):
-            if def_type is None:
-                def_type = def_block.tag
-
             def_name_elem = def_block.find("defName")
-            if def_name_elem is None or not def_name_elem.text.strip():
+            if def_name_elem is None or not (def_name_elem.text or "").strip():
                 continue
             def_name = def_name_elem.text.strip()
+            lines_collected = entries_by_type.setdefault(def_block.tag, [])
 
             stack = [(def_block, [])]
             while stack:
                 elem, path_so_far = stack.pop()
                 for child in list(elem):
-                    if child.tag != def_type:
-                        next_path = path_so_far + [child.tag]
-                    else:
-                        next_path = path_so_far
+                    next_path = get_child_path(elem, child, path_so_far)
 
                     stack.append((child, next_path))
 
@@ -319,12 +328,10 @@ def parse_single_defs_file(xml_path):
                         lines_ = extracted_text.splitlines()
                         lines_collected.append((comment_, full_key, lines_))
 
-        if not lines_collected:
-            return (None, None)
-        return (def_type, lines_collected)
+        return {def_type: entries for def_type, entries in entries_by_type.items() if entries}
     except Exception as e:
         log_message(f"Error parsing {xml_path}: {e}")
-        return (None, None)
+        return {}
 
 def remove_outer_tag(raw_xml, tag):
     open_pat = re.compile(rf"<\s*{re.escape(tag)}(\s|>)")

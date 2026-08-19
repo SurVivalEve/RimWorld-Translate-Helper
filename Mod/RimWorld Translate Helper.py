@@ -114,7 +114,18 @@ def parse_single_keyed_file(xml_path):
 
 def should_extract_tag(tag_name):
     lower = tag_name.lower()
-    return (lower in ("label", "description")) or ("string" in lower)
+    return (lower in ("label", "customlabel", "description")) or ("string" in lower)
+
+def get_child_path(parent, child, path):
+    if child.tag != "li":
+        return path + [child.tag]
+
+    identifier = child.findtext("def") or child.findtext("key")
+    if identifier:
+        return path + [identifier.strip()]
+
+    siblings = [item for item in parent if item.tag == "li"]
+    return path + [str(siblings.index(child))]
 
 def remove_outer_tag(raw_xml, tag):
     open_pat = re.compile(rf"<\s*{re.escape(tag)}(\s|>)")
@@ -135,68 +146,46 @@ def remove_outer_tag(raw_xml, tag):
 
 def parse_single_defs_file(xml_path):
     """
-    Extract translation entries from a RimWorld Defs XML file using iterative parsing.
-    Returns (def_type, list_of_entries) or (None, None).
+    Extract translation entries from a RimWorld Defs XML file.
+    Returns a mapping of Def type to translation entries.
     """
     try:
-        context = ET.iterparse(xml_path, events=("start", "end"))
-        root = None
-        current_def = None
-        def_type = None
-        lines_collected = []
-        def_name = None
+        root = ET.parse(xml_path).getroot()
+        if root.tag != "Defs":
+            return {}
 
-        for event, elem in context:
-            if root is None:
-                root = elem
-                if root.tag != "Defs":
-                    return (None, None)
+        entries_by_type = {}
+        for def_block in root:
+            def_name = (def_block.findtext("defName") or "").strip()
+            if not def_name:
                 continue
 
-            if event == "start" and def_type is None:
-                if elem is not None and elem is not root:
-                    def_type = elem.tag
+            lines_collected = entries_by_type.setdefault(def_block.tag, [])
+            stack = [(def_block, [])]
+            while stack:
+                parent, path = stack.pop()
+                for child in parent:
+                    child_path = get_child_path(parent, child, path)
+                    stack.append((child, child_path))
+                    if not should_extract_tag(child.tag):
+                        continue
 
-            if event == "start" and elem.tag == "defName":
-                current_def = elem
-            elif event == "end":
-                if elem.tag == "defName" and current_def is elem:
-                    def_name = (elem.text or "").strip()
-                elif def_name and should_extract_tag(elem.tag):
-                    path_list = []
-                    parent = elem
-                    while parent is not None and parent is not root:
-                        path_list.append(parent.tag)
-                        parent = parent.getparent() if hasattr(parent, "getparent") else None
-                    path_list.reverse()
-                    if len(path_list) > 1 and path_list[0] == "Defs":
-                        path_list = path_list[1:]
-                    if path_list and path_list[0] == def_type:
-                        path_list = path_list[1:]
-                    if len(path_list) > 1:
-                        dotted_path = ".".join(path_list[1:])
+                    if not list(child) and child.text:
+                        extracted_text = child.text.strip()
                     else:
-                        dotted_path = path_list[-1] if path_list else elem.tag
+                        sub_raw = ET.tostring(child, encoding="unicode")
+                        extracted_text = html.unescape(remove_outer_tag(sub_raw, child.tag))
+                    full_key = f"{def_name}.{'.'.join(child_path)}"
+                    lines_collected.append((
+                        build_comment(extracted_text),
+                        full_key,
+                        extracted_text.splitlines()
+                    ))
 
-                    if not list(elem) and elem.text:
-                        extracted_text = elem.text.strip()
-                    else:
-                        sub_raw = ET.tostring(elem, encoding="unicode")
-                        extracted_text = html.unescape(remove_outer_tag(sub_raw, elem.tag))
-                    comment_ = build_comment(extracted_text)
-                    lines_ = extracted_text.splitlines()
-                    full_key = f"{def_name}.{dotted_path}"
-                    lines_collected.append((comment_, full_key, lines_))
-
-                if elem.tag == def_type:
-                    def_name = None
-
-        if not lines_collected:
-            return (None, None)
-        return (def_type, lines_collected)
+        return {def_type: entries for def_type, entries in entries_by_type.items() if entries}
     except Exception as e:
         log_message(translator_log_text, f"Error parsing {xml_path}: {e}", "error")
-        return (None, None)
+        return {}
 
 # ------------------------------
 # 4. FILE WRITING & MERGING FUNCTIONS
@@ -562,12 +551,12 @@ def translator_extract_translation(dest_folder=None, simulate=False):
             for file in files:
                 if file.lower().endswith(".xml"):
                     src_path = os.path.join(root_dir, file)
-                    def_type, lines = parse_single_defs_file(src_path)
-                    if def_type and lines:
+                    entries_by_type = parse_single_defs_file(src_path)
+                    for def_type, lines in entries_by_type.items():
                         out_folder = os.path.join(def_injected_path, def_type)
                         os.makedirs(out_folder, exist_ok=True)
                         out_path = os.path.join(out_folder, file)
-                        if update_mode == "Merge" and os.path.exists(out_path):
+                        if os.path.exists(out_path):
                             merge_translation_file(out_path, lines)
                         else:
                             write_translation_file(out_path, lines)
@@ -613,8 +602,8 @@ def translator_extract_translation(dest_folder=None, simulate=False):
                         for xml_file in f_list:
                             if xml_file.lower().endswith(".xml"):
                                 src_path = os.path.join(root_d, xml_file)
-                                def_type, lines = parse_single_defs_file(src_path)
-                                if def_type and lines:
+                                entries_by_type = parse_single_defs_file(src_path)
+                                for def_type, lines in entries_by_type.items():
                                     out_folder = os.path.join(def_injected_path, def_type)
                                     os.makedirs(out_folder, exist_ok=True)
                                     naming_opt = translator_submod_naming_var.get()
